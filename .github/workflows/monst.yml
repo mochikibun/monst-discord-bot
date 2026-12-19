@@ -7,7 +7,7 @@ on:
       mode:
         description: 投稿モード（checkは投稿・履歴更新なし）
         type: choice
-        options: [morning, campaigns, weekly, check]
+        options: [morning, campaigns, weekly, check, test_daily, test_weekly]
         default: check
 permissions:
   contents: write
