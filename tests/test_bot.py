@@ -82,7 +82,41 @@ class Tests(unittest.TestCase):
         self.assertIn('属性未確認',text)
         self.assertIn('⚠ 未確認',text)
 
-    def test_check_and_monday(self):
+    def test_weekly_event_boundaries(self):
+        now = bot.local_time('2026-12-21T04:45')
+        def event(name, a, b):
+            return dict(category='イベント系クエスト', title=name, startAt=a, endAt=b)
+        events = bot.events_from({'events': [
+            event('期限切れ','2026-12-01T12:00','2026-12-21T03:59'),
+            event('覇者の塔','2026-12-07T12:00','2026-12-25T11:59'),
+            event('禁忌の獄','2026-12-21T12:00','2027-01-08T11:59'),
+            event('日曜分','2026-12-27T23:59','2026-12-31T11:59'),
+            event('翌週分','2026-12-28T00:00','2026-12-31T11:59')]})
+        daily, weekly = [''.join(bot.calendar_lines((now, [], events), flag)) for flag in (False, True)]
+        self.assertNotIn('日曜分', daily)
+        self.assertIn('日曜分', weekly)
+        self.assertIn('今週終了】覇者の塔', weekly)
+        for msg in (daily, weekly):
+            self.assertIn('禁忌の獄｜01/08(金) 11:59まで', msg)
+            self.assertNotIn('期限切れ', msg)
+            self.assertNotIn('翌週分', msg)
+
+    def test_raid_carry_and_failure(self):
+        now = bot.local_time('2027-01-01T04:45')
+        html = '<table><tr><th>12/31(木)12:00〜1/1(金)11:59</th></tr><tr>'
+        for grade in ('黎絶','轟絶','滅絶','爆絶'):
+            html += f'<td><a>テスト</a><hr><a>{grade}の攻略</a></td>'
+        cache = bot.raids_from(BeautifulSoup(html + '</tr></table>', 'html.parser'), now.date())
+        self.assertEqual(len(cache), 3)
+        with patch.object(bot, 'fetch', side_effect=ValueError), patch.object(bot.requests, 'get', side_effect=TimeoutError):
+            info = bot.calendar_info(now, {'raid_cache':cache})
+        msg = ''.join(bot.render([], now.date(), False, info))
+        self.assertIn('01/01(金) 11:59まで', msg)
+        self.assertIn('対象イベントの期間を確認できません', msg)
+        self.assertNotIn('爆絶', msg)
+
+    @patch.object(bot, 'calendar_info', return_value=None)
+    def test_check_and_monday(self, calendar_mock):
         for mode,count in [('check',0),('morning',2),('weekly',1)]:
             with patch.dict(bot.os.environ,{'MODE':mode,'DISCORD_WEBHOOK_URL':'dummy'}),patch.object(bot,'gather',return_value=[]),patch.object(bot,'STATE',Path('nonexistent-state-test.json')),patch.object(bot,'save_state'),patch.object(bot,'publish') as pub,patch.object(bot,'datetime') as dt:
                 dt.now.return_value=__import__('datetime').datetime(2026,10,19,6,tzinfo=bot.JST)
