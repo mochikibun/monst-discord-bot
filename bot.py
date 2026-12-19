@@ -589,7 +589,7 @@ def publish(state, records, today, weekly, webhook, info=None):
 def main():
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     mode = os.environ.get('MODE', 'morning')
-    if mode not in ('morning', 'campaigns', 'weekly', 'check'): raise ValueError('不明なMODE')
+    if mode not in ('morning', 'campaigns', 'weekly', 'check', 'test_daily', 'test_weekly'): raise ValueError('不明なMODE')
     now = datetime.now(JST); today = now.date()
     state = json.loads(STATE.read_text(encoding='utf-8')) if STATE.exists() else {}
     if not isinstance(state, dict): raise ValueError('seen.jsonはオブジェクトである必要があります')
@@ -597,13 +597,24 @@ def main():
     state['campaign_count'] = len(records)
     state['last_campaign_check'] = now.isoformat()
     state['last_issues'] = list(dict.fromkeys(ISSUES))
-    info = calendar_info(now, state, mode == 'weekly')
+    info = calendar_info(now, state, mode in ('weekly', 'test_weekly'))
     if mode == 'check':
         for weekly in (False, True):
             for chunk in render(records, today, weekly, info): print(chunk)
         return
     webhook = os.environ.get('DISCORD_WEBHOOK_URL', '').strip()
     if not webhook: raise RuntimeError('DISCORD_WEBHOOK_URL が未設定です')
+    if mode in ('test_daily', 'test_weekly'):
+        # 毎回最新の本文を生成。投稿済み判定と履歴保存を通さない。
+        weekly = mode == 'test_weekly'
+        label = '週間' if weekly else '朝刊'
+        chunks = render(records, today, weekly, info)
+        for i, chunk in enumerate(chunks, 1):
+            if i > 1:
+                time.sleep(1)
+            send(webhook, f'🧪 **テスト投稿｜{label} {i}/{len(chunks)}**\n{chunk}')
+        logging.info('テスト投稿完了 %s %d通（履歴更新なし）', label, len(chunks))
+        return
     publish(state, records, today, mode == 'weekly', webhook, info)
     if mode == 'morning' and today.weekday() == 0:
         publish(state, records, today, True, webhook, info)
