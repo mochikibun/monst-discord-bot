@@ -1,7 +1,7 @@
 name: モンストキャンペーン一覧
 on:
   schedule:
-    - cron: '0 21 * * *' # UTC 日曜21時はJST月曜6時。月曜は日次＋週間。
+    - cron: '45 19 * * *' # UTC 日曜21時はJST月曜6時。月曜は日次＋週間。
   workflow_dispatch:
     inputs:
       mode:
