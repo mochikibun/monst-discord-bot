@@ -1,4 +1,4 @@
-"""モンストのキャンペーン日程のみをDiscordへ投稿するBot。
+"""モンストのキャンペーン日程と降臨・イベント情報をDiscordへ投稿するBot。
 情報源は公式キャンペーン記事を優先し、攻略サイトは補助候補として参照。
 """
 import hashlib
@@ -45,7 +45,7 @@ def issue(message):
 
 def fetch(url):
     host = urlparse(url).hostname
-    if urlparse(url).scheme != 'https' or host not in {'www.monster-strike.com', *SITES.values()}:
+    if urlparse(url).scheme != 'https' or host not in {GW_HOST, 'www.monster-strike.com', *SITES.values()}:
         raise ValueError('許可されていない取得先')
     origin = 'https://' + host
     if origin not in ROBOTS:
@@ -296,7 +296,144 @@ def split_messages(text, limit=1800):
     return result
 
 
-def render(records, today, weekly=False):
+# GameWith公開カレンダー（https://gamewith.jp/terms 確認 2026-12-19）。
+# 日程の事実だけを朝刊・週間で共有する。記事本文・画像は配信しない。
+GW_HOST = 'xn--eckwa2aa3a9c8j8bve9d.gamewith.jp'
+CALENDAR = 'https://' + GW_HOST + '/article/show/161166'
+EVENT_DATA = 'https://firebasestorage.googleapis.com/v0/b/monst-tool-prod.firebasestorage.app/o/monst-calendar%2Fcalendar.json?alt=media'
+SLOT = re.compile(r'(\d{1,2})/(\d{1,2})(?:[（(][^）)]*[）)])?(\d{1,2}):(\d{2})')
+
+
+def raids_from(page, day):
+    raids = set()
+    for table in page.select('table'):
+        if not re.search('[轟黎滅]絶の攻略', table.text):
+            continue
+        slot = None
+        for row in table.select('tr'):
+            if row.th:
+                slot = None
+                dates = SLOT.findall(re.sub(r'\s+', '', row.th.text))
+                if len(dates) != 2:
+                    continue
+                times = []
+                for parts in dates:
+                    m, d, h, minute = map(int, parts)
+                    year = day.year + (day.month == 12 and m == 1) - (day.month == 1 and m == 12)
+                    times.append(datetime(year, m, d, h, minute, tzinfo=JST))
+                if times[0] <= times[1] and day - timedelta(days=1) <= times[0].date() <= day + timedelta(days=8):
+                    slot = times
+            if not slot:
+                continue
+            for cell in row.select('td'):
+                grade = re.search(r'([轟黎滅]絶)の攻略', cell.text)
+                if not grade or not cell.a:
+                    continue
+                name = clean(cell.a.get_text())
+                if not name or '攻略' in name:
+                    continue
+                start, end = slot
+                special = re.search(r'(\d{1,2})時(?:(\d+)分)?[〜～~]', cell.text)
+                if special:
+                    start = start.replace(hour=int(special[1]), minute=int(special[2] or 0))
+                if start <= end:
+                    raids.add((start.isoformat(), end.isoformat(), grade[1], name))
+    return sorted(raids)
+
+
+def events_from(data):
+    events = set()
+    for item in data['events']:
+        if item.get('category') not in ('イベント系クエスト', 'コラボ') or not item.get('endAt'):
+            continue
+        try:
+            start, end = [local_time(item[k]) for k in ('startAt', 'endAt')]
+            name = clean(item['title'])
+            if name and start <= end:
+                events.add((end, start, name))
+        except (TypeError, ValueError, KeyError):
+            continue
+    return sorted(events)
+
+
+def local_time(value):
+    dt = datetime.fromisoformat(value)
+    return dt.astimezone(JST) if dt.tzinfo else dt.replace(tzinfo=JST)
+
+
+def calendar_info(now, state, weekly_only=False):
+    raids, events = [], []
+    day = now.date()
+    if not weekly_only:
+        try:
+            raids = raids_from(fetch(CALENDAR), day)
+        except Exception as exc:
+            logging.warning('GameWith 降臨表取得失敗 %s', type(exc).__name__)
+        # 表から消えた前日開始分のみ補完。当日開始分は常に最新の表を優先。
+        carry = [tuple(r) for r in state.get('raid_cache', [])
+                 if r[0][:10] < day.isoformat() <= r[1][:10]]
+        if not any(r[0][:10] < day.isoformat() <= r[1][:10] for r in raids):
+            raids = sorted(set(raids + carry))
+        state['raid_cache'] = [r for r in raids if r[0][:10] <= day.isoformat() <= r[1][:10]]
+    try:
+        response = requests.get(EVENT_DATA, headers=HEADERS, timeout=15, allow_redirects=False)
+        if response.status_code == 200:
+            events = events_from(response.json())
+    except Exception as exc:
+        logging.warning('GameWith イベント取得失敗 %s', type(exc).__name__)
+    return now.replace(second=0, microsecond=0), raids, events
+
+
+def stamp(t):
+    return f'{t:%m/%d}({"月火水木金土日"[t.weekday()]}) {t:%H:%M}'
+
+
+def calendar_lines(info, weekly):
+    now, raids, events = info
+    day = now.date()
+    lines = []
+    if not weekly:
+        lines.append('\n⚔️ **今日の降臨｜轟絶・黎絶・滅絶**')
+        active, upcoming = {}, {}
+        for a, b, grade, name in raids:
+            start, end = local_time(a), local_time(b)
+            if start.date() <= day and end >= now:
+                groups = active if start <= now else upcoming
+                groups.setdefault((start, end), []).append(f'【{grade}】{name}')
+        for groups, label in ((active, '降臨中'), (upcoming, '本日開始')):
+            for (start, end), names in groups.items():
+                prefix = f'{start:%H:%M}〜' if start > now else ''
+                lines.append(f'**{label}** {prefix}{stamp(end)}まで')
+                lines.extend('・' + n for n in names)
+        if not active and not upcoming:
+            lines.append('対象の降臨予定を確認できませんでした。')
+        elif not upcoming and now.hour < 12:
+            lines.append('※本日開始分は未確認です。')
+        elif not active and now.hour < 12:
+            lines.append('※前日からの降臨は未確認です。')
+    lines.append('\n📅 **' + ('今週のイベント｜終了が早い順' if weekly else '開催中・本日開始のイベント') + '**')
+    stop = day + timedelta(days=6 if weekly else 0)
+    shown = 0
+    for end, start, name in events:
+        if end < now or start.date() > stop:
+            continue
+        if start > now:
+            status = ('本日' + start.strftime('%H:%M') if start.date() == day else stamp(start)) + '開始'
+        elif end.date() == day:
+            status = '本日終了'
+        elif weekly and end.date() <= stop:
+            status = '今週終了'
+        else:
+            status = '開催中'
+        lines.append(f'・【{status}】{name}｜{stamp(end)}まで')
+        shown += 1
+    if not shown:
+        lines.append('対象イベントの期間を確認できませんでした。')
+    lines.append(f'出典：GameWith <{CALENDAR}>（日本時間・掲載分）')
+    return lines
+
+
+def render(records, today, weekly=False, info=None):
     end = today + timedelta(days=6) if weekly else today
     title = f'{today:%Y/%m/%d}〜{end:%m/%d} モンスト 週間スケジュール' if weekly else f'{today:%Y/%m/%d} モンスト キャンペーン一覧'
     lines = ['🎁 **' + title + '**']
@@ -321,6 +458,8 @@ def render(records, today, weekly=False):
     if len(lines) == 1: lines.append('確認できた対象期間の日程はありません（開催なしとは限りません）。')
     if ISSUES: lines.append('⚠ 未確認：取得失敗または日程を確定できない情報があります。公式情報をご確認ください。')
     lines.append('\n※日程は取得時点の情報です。日付単位の掲載のため開始・終了時刻は出典をご確認ください。')
+    if info is not None:
+        lines.extend(calendar_lines(info, weekly))
     return split_messages('\n'.join(lines))
 
 
@@ -348,13 +487,13 @@ def send(webhook, content):
     raise RuntimeError('Discordレート制限が継続しています')
 
 
-def publish(state, records, today, weekly, webhook):
+def publish(state, records, today, weekly, webhook, info=None):
     key = ('weekly:' if weekly else 'daily:') + today.isoformat()
     if not weekly and state.get('last_campaign_morning') == today.isoformat(): return
     deliveries = state.setdefault('deliveries', {})
     if deliveries.get(key, {}).get('complete'): return
     # 初回の本文を固定し、途中失敗時に同じ続きから再開する。
-    delivery = deliveries.setdefault(key, {'chunks': render(records, today, weekly), 'sent': 0})
+    delivery = deliveries.setdefault(key, {'chunks': render(records, today, weekly, info), 'sent': 0})
     save_state(state)
     for i in range(delivery['sent'], len(delivery['chunks'])):
         send(webhook, delivery['chunks'][i])
@@ -377,14 +516,16 @@ def main():
     state['campaign_count'] = len(records)
     state['last_campaign_check'] = now.isoformat()
     state['last_issues'] = list(dict.fromkeys(ISSUES))
+    info = calendar_info(now, state, mode == 'weekly')
     if mode == 'check':
-        for chunk in render(records, today): print(chunk)
+        for weekly in (False, True):
+            for chunk in render(records, today, weekly, info): print(chunk)
         return
     webhook = os.environ.get('DISCORD_WEBHOOK_URL', '').strip()
     if not webhook: raise RuntimeError('DISCORD_WEBHOOK_URL が未設定です')
-    publish(state, records, today, mode == 'weekly', webhook)
+    publish(state, records, today, mode == 'weekly', webhook, info)
     if mode == 'morning' and today.weekday() == 0:
-        publish(state, records, today, True, webhook)
+        publish(state, records, today, True, webhook, info)
     save_state(state)
 
 
