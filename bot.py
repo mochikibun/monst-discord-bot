@@ -341,6 +341,37 @@ def raids_from(page, day):
     return sorted(raids)
 
 
+def collab_title(item):
+    # 終了日時はコラボ本体からのみ取得。交換期限や個別クエストは除外。
+    if item.get('subCategory'):
+        return ''
+    for value in (item.get('displayTitle'), item.get('title')):
+        if not isinstance(value, str):
+            continue
+        match = re.fullmatch(r'(.+?)コラボ(?:イベント)?(?:第[0-9０-９]+弾)?(?:開催中|開催)?[！!]*', clean(value))
+        if match:
+            title = re.sub(r'^(?:モンスト\s*[×xX]|TVアニメ)\s*', '', match[1]).strip()
+            quoted = re.search(r'[「『](.+?)[」』]', title)
+            title = quoted[1] if quoted else title.removesuffix('との').strip()
+            if title:
+                return title + 'コラボイベント'
+    return ''
+
+
+def collab_lines(now, events, last):
+    summaries = {}
+    regular = []
+    for end, start, name in events:
+        if not name.endswith('コラボイベント'):
+            regular.append((end, start, name))
+            continue
+        if end < now or start.date() > last:
+            continue
+        status = '開催中' if start <= now else f'{start.month}月{start.day}日 {start:%H:%M}開始予定'
+        summaries.setdefault(name, f'🎉 {name}が{status}（{end.month}月{end.day}日まで！）')
+    return list(summaries.values()), regular
+
+
 def events_from(data):
     events = set()
     for item in data['events']:
@@ -348,7 +379,7 @@ def events_from(data):
             continue
         try:
             start, end = [local_time(item[k]) for k in ('startAt', 'endAt')]
-            name = clean(item['title'])
+            name = collab_title(item) if item['category'] == 'コラボ' else clean(item['title'])
             if name and start <= end:
                 events.add((end, start, name))
         except (TypeError, ValueError, KeyError):
@@ -388,32 +419,73 @@ def stamp(t):
     return f'{t:%m/%d}({"月火水木金土日"[t.weekday()]}) {t:%H:%M}'
 
 
+def weekly_events(now, events):
+    day = now.date()
+    last = day + timedelta(days=6)
+    collabs, events = collab_lines(now, events, last)
+    ending, opening, continuing = {}, {}, {}
+    for end, start, name in sorted(events):
+        if end < now or start.date() > last:
+            continue
+        if start > now:
+            opening.setdefault(start, []).append((end, name))
+        else:
+            group = ending if end.date() <= last else continuing
+            group.setdefault(end, []).append(name)
+
+    def when(t):
+        return f'今日 {t:%H:%M}' if t.date() == day else stamp(t)
+
+    lines = ['\n📅 **今週のイベント**']
+    lines.extend(collabs)
+    for group, title in ((ending, '🔴 今週終了'), (opening, '🟢 今週開始'),
+                         (continuing, '🔵 開催中・来週以降も継続')):
+        if not group:
+            continue
+        lines.append(f'\n**{title}**')
+        for t, items in sorted(group.items()):
+            if group is opening:
+                lines.append(f'**{when(t)} 開始**')
+                for end, name in items:
+                    lines.append(f'・{name}（{when(end)}まで）')
+            else:
+                lines.append(f'**{when(t)}まで**')
+                lines.extend('・' + name for name in items)
+    if not (collabs or ending or opening or continuing):
+        lines.append('対象イベントの期間を確認できませんでした。')
+    lines.append(f'\n[GameWithのイベントカレンダー](<{CALENDAR}>) ｜ 日本時間')
+    return lines
+
+
 def calendar_lines(info, weekly):
     now, raids, events = info
     day = now.date()
     lines = []
-    if not weekly:
-        lines.append('\n⚔️ **今日の降臨｜轟絶・黎絶・滅絶**')
-        active, upcoming = {}, {}
-        for a, b, grade, name in raids:
-            start, end = local_time(a), local_time(b)
-            if start.date() <= day and end >= now:
-                groups = active if start <= now else upcoming
-                groups.setdefault((start, end), []).append(f'【{grade}】{name}')
-        for groups, label in ((active, '降臨中'), (upcoming, '本日開始')):
-            for (start, end), names in groups.items():
-                prefix = f'{start:%H:%M}〜' if start > now else ''
-                lines.append(f'**{label}** {prefix}{stamp(end)}まで')
-                lines.extend('・' + n for n in names)
-        if not active and not upcoming:
-            lines.append('対象の降臨予定を確認できませんでした。')
-        elif not upcoming and now.hour < 12:
-            lines.append('※本日開始分は未確認です。')
-        elif not active and now.hour < 12:
-            lines.append('※前日からの降臨は未確認です。')
-    lines.append('\n📅 **' + ('今週のイベント｜終了が早い順' if weekly else '開催中・本日開始のイベント') + '**')
-    stop = day + timedelta(days=6 if weekly else 0)
-    shown = 0
+    if weekly:
+        return weekly_events(now, events)
+    lines.append('\n⚔️ **今日の降臨｜轟絶・黎絶・滅絶**')
+    active, upcoming = {}, {}
+    for a, b, grade, name in raids:
+        start, end = local_time(a), local_time(b)
+        if start.date() <= day and end >= now:
+            groups = active if start <= now else upcoming
+            groups.setdefault((start, end), []).append(f'【{grade}】{name}')
+    for groups, label in ((active, '降臨中'), (upcoming, '本日開始')):
+        for (start, end), names in groups.items():
+            prefix = f'{start:%H:%M}〜' if start > now else ''
+            lines.append(f'**{label}** {prefix}{stamp(end)}まで')
+            lines.extend('・' + n for n in names)
+    if not active and not upcoming:
+        lines.append('対象の降臨予定を確認できませんでした。')
+    elif not upcoming and now.hour < 12:
+        lines.append('※本日開始分は未確認です。')
+    elif not active and now.hour < 12:
+        lines.append('※前日からの降臨は未確認です。')
+    lines.append('\n📅 **' + '開催中・本日開始のイベント' + '**')
+    stop = day
+    collabs, events = collab_lines(now, events, stop)
+    lines.extend(collabs)
+    shown = len(collabs)
     for end, start, name in events:
         if end < now or start.date() > stop:
             continue
@@ -421,8 +493,6 @@ def calendar_lines(info, weekly):
             status = ('本日' + start.strftime('%H:%M') if start.date() == day else stamp(start)) + '開始'
         elif end.date() == day:
             status = '本日終了'
-        elif weekly and end.date() <= stop:
-            status = '今週終了'
         else:
             status = '開催中'
         lines.append(f'・【{status}】{name}｜{stamp(end)}まで')
@@ -459,7 +529,18 @@ def render(records, today, weekly=False, info=None):
     if ISSUES: lines.append('⚠ 未確認：取得失敗または日程を確定できない情報があります。公式情報をご確認ください。')
     lines.append('\n※日程は取得時点の情報です。日付単位の掲載のため開始・終了時刻は出典をご確認ください。')
     if info is not None:
-        lines.extend(calendar_lines(info, weekly))
+        calendar = calendar_lines(info, weekly)
+        if weekly:
+            # 長い週間投稿は行の途中で切らずに分割する。
+            parts = split_messages('\n'.join(lines))
+            for line in calendar:
+                section = '\n' + line
+                if len((parts[-1] + section).encode('utf-16-le')) > 3600:
+                    parts.extend(split_messages(line.lstrip()))
+                else:
+                    parts[-1] += section
+            return parts
+        lines.extend(calendar)
     return split_messages('\n'.join(lines))
 
 
